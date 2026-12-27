@@ -51,3 +51,22 @@ FALLBACK_PERIOD = "6mo"
 
 # Live refresh cadence (seconds) for the auto-refresh component.
 REFRESH_SECONDS = 60
+
+# Lookback windows: the user picks a WINDOW (how far back the chart reaches);
+# the app picks the bar size that fits Yahoo's limits automatically
+# (1m -> 7 days cap, 5m/15m/30m -> 60d, 1h -> 730d, >=1d -> full history).
+# "trim" cuts the fetched window to the exact duration requested.
+LOOKBACK_MAP = {
+    "1 hour":   {"interval": "1m",  "period": "1d",  "trim": "1h", "tv": "1"},
+    "4 hours":  {"interval": "5m",  "period": "1d",  "trim": "4h", "tv": "5"},
+    "1 day":    {"interval": "5m",  "period": "1d",  "trim": None, "tv": "5"},
+    "5 days":   {"interval": "15m", "period": "5d",  "trim": None, "tv": "15"},
+    "1 week":   {"interval": "1h",  "period": "1mo", "trim": "7D", "tv": "60"},
+    "1 month":  {"interval": "1h",  "period": "1mo", "trim": None, "tv": "60"},
+    "3 months": {"interval": "1h",  "period": "3mo", "trim": None, "tv": "60"},
+    "6 months": {"interval": "1h",  "period": "6mo", "trim": None, "tv": "60"},
+    "1 year":   {"interval": "1d",  "period": "1y",  "trim": None, "tv": "D"},
+    "2 years":  {"interval": "1d",  "period": "2y",  "trim": None, "tv": "D"},
+    "5 years":  {"interval": "1wk", "period": "5y",  "trim": None, "tv": "W"},
+    "Max":      {"interval": "1mo", "period": "max", "trim": None, "tv": "M"},
+}

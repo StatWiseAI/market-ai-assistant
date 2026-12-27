@@ -26,7 +26,7 @@ sys.path.append(str(Path(__file__).resolve().parent.parent))
 
 import statwise_theme as swt
 
-from src.config import SYMBOLS, TV_SYMBOLS, TV_INTERVALS, INTERVALS, DEFAULT_INTERVAL, DEFAULT_PERIOD, REFRESH_SECONDS
+from src.config import SYMBOLS, TV_SYMBOLS, TV_INTERVALS, INTERVALS, DEFAULT_INTERVAL, DEFAULT_PERIOD, REFRESH_SECONDS, LOOKBACK_MAP
 from src.data_pipeline import fetch_ohlcv
 from src.indicators import aggregate_technical_gauge, compute_ema
 from src.advanced_analysis import volume_profile, fib_levels, amd_phases, trade_plan
@@ -59,13 +59,24 @@ else:
     _default = _provs[0] if len(_provs) == 1 else st.sidebar.radio("AI provider", _provs, index=0, horizontal=True)
     _ai_hint = None
 ai_provider = _default if _provs else None
-interval = st.sidebar.selectbox("Timeframe", INTERVALS, index=INTERVALS.index(DEFAULT_INTERVAL))
-# Yahoo limits: 1m -> last 7 days; 5m-1h -> ~60 days; 4h is built by resampling 1h.
-PERIODS_BY_TF = {"1m": ["1d", "5d", "7d"], "5m": ["5d", "1mo"], "15m": ["5d", "1mo"],
-                 "30m": ["5d", "1mo"], "1h": ["1mo", "3mo"], "4h": ["3mo", "6mo"],
-                 "1d": ["3mo", "6mo", "1y"], "1wk": ["1y", "2y"]}
-period = st.sidebar.selectbox("Lookback window", PERIODS_BY_TF.get(interval, ["5d", "1mo"]), index=0)
-st.sidebar.caption(f"Valid lookbacks for {interval}: " + ", ".join(PERIODS_BY_TF.get(interval, [])))
+_lb_name = st.sidebar.selectbox("Chart lookback", list(LOOKBACK_MAP.keys()), index=3,
+                                help="How far back the chart reaches - 1 hour to full history. "
+                                     "The bar size is chosen automatically (1m for hours, 5m/15m "
+                                     "for days, 1h for months, 1d/1wk for years).")
+_lb = LOOKBACK_MAP[_lb_name]
+interval = st.sidebar.selectbox("Bar size (advanced override)", ["auto"] + INTERVALS, index=0,
+                                help="Leave on auto. Incompatible bar/lookback pairs (e.g. 1m over "
+                                     "1 year) fall back to daily data.")
+if interval == "auto":
+    yf_interval, resample_to = _lb["interval"], None
+    tv_int, bar_label = _lb["tv"], _lb["interval"]
+elif interval == "4h":
+    yf_interval, resample_to = "1h", "4h"
+    tv_int, bar_label = TV_INTERVALS.get("4h", "240"), "4h"
+else:
+    yf_interval, resample_to = interval, None
+    tv_int, bar_label = TV_INTERVALS.get(interval, "15"), interval
+yf_period = _lb["period"]
 
 events_raw = st.sidebar.text_area(
     "Upcoming economic events (optional, one per line)",
@@ -92,12 +103,13 @@ def _fetch(symbol_display: str, interval: str, period: str) -> pd.DataFrame:
     return fetch_ohlcv(symbol_display, interval=interval, period=period, use_cache=False)
 
 try:
-    with st.spinner(f"Fetching live {interval} data for {symbol_display}…"):
-        yf_interval, yf_period = ("1h", period) if interval == "4h" else (interval, period)
+    with st.spinner(f"Fetching live data for {symbol_display}…"):
         raw = _fetch(symbol_display, yf_interval, yf_period)
-        if interval == "4h" and not raw.empty:
-            df = raw.resample("4h").agg({"Open": "first", "High": "max", "Low": "min",
-                                         "Close": "last", "Volume": "sum"}).dropna()
+        if resample_to and not raw.empty:
+            df = raw.resample(resample_to).agg({"Open": "first", "High": "max", "Low": "min",
+                                                "Close": "last", "Volume": "sum"}).dropna()
+        elif not raw.empty and _lb["trim"]:
+            df = raw[raw.index >= raw.index.max() - pd.Timedelta(_lb["trim"])]
         else:
             df = raw
         fetch_time = datetime.now(BERLIN)
@@ -129,7 +141,7 @@ with _hdr[4]:
                 unsafe_allow_html=True)
 st.divider()
 
-st.title(f"{symbol_display} — {interval} live read")
+st.title(f"{symbol_display} — {_lb_name} window · {bar_label} bars")
 
 # ---------------------------------------------------------------------------
 # Row 1: price chart + gauge
@@ -186,13 +198,12 @@ with tab_tv:
                "indicators and drawing tools.")
     from streamlit.components.v1 import html as st_html
     tv_sym = TV_SYMBOLS.get(symbol_display, "NASDAQ:AAPL")
-    tv_int = TV_INTERVALS.get(interval, "15")
     widget = f"""<!-- TradingView Widget -->
     <div class="tradingview-widget-container" style="height:520px;">
       <iframe src="https://s.tradingview.com/widgetembed/?symbol={tv_sym}&interval={tv_int}&theme=light&style=candles&timezone=Etc%2FUTC&hide_side_toolbar=0&withdateranges=1&studies=RSI%40tv-basicstudies" style="width:100%;height:100%;border:0;" allowtransparency="true" allowfullscreen></iframe>
     </div>"""
     st_html(widget, height=520)
-    st.caption(f"Symbol: {tv_sym} · default interval: {interval} · RSI study preloaded.")
+    st.caption(f"Symbol: {tv_sym} · default interval: {bar_label} · RSI study preloaded. Change both in the TradingView toolbar.")
 
 with tab_vp:
     vp = volume_profile(df, bins=24)
@@ -201,15 +212,33 @@ with tab_vp:
     c2.metric("Value area low", f"{vp['value_area'][0]:.2f}" if vp["value_area"][0] == vp["value_area"][0] else "n/a")
     c3.metric("Value area high", f"{vp['value_area'][1]:.2f}" if vp["value_area"][1] == vp["value_area"][1] else "n/a")
     prof = vp["profile"]
-    fig = go.Figure(go.Bar(x=prof["volume"], y=prof["price"], orientation="h",
-                           marker_color=swt.NAVY, name="volume"))
-    fig.update_layout(height=420, margin=dict(l=10, r=10, t=30, b=10),
-                      xaxis_title="Volume traded in bin", yaxis_title="Price",
-                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    # Volume profile OVERLAID on the candles: candles share the y (price) axis,
+    # horizontal volume bars sit in a right-margin panel on their own x axis.
+    fig = go.Figure(data=[go.Candlestick(
+        x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
+        increasing_line_color=swt.NAVY, decreasing_line_color=swt.ORANGE, name="Price")])
+    fig.add_trace(go.Bar(x=prof["volume"], y=prof["price"], orientation="h",
+                         xaxis="x2", yaxis="y", marker_color="rgba(228,103,38,0.55)",
+                         name="Volume profile", hoverinfo="skip"))
+    fig.add_hline(y=vp["poc"], line=dict(color="#C44242", width=1.6, dash="dash"),
+                  annotation_text="POC", annotation_font_size=10)
+    va_lo, va_hi = vp["value_area"]
+    if va_lo == va_lo and va_hi == va_hi:
+        fig.add_hrect(y0=va_lo, y1=va_hi, fillcolor="rgba(30,76,110,0.08)", line_width=0,
+                      annotation_text="value area (70%)", annotation_position="top left",
+                      annotation_font_size=10)
+    fig.update_layout(height=440, xaxis_rangeslider_visible=False,
+                      margin=dict(l=10, r=10, t=30, b=10),
+                      xaxis=dict(domain=[0, 0.80]),
+                      xaxis2=dict(domain=[0.82, 1.0], title="Volume"),
+                      yaxis_title="Price",
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      legend=dict(orientation="h", y=1.08, x=0))
     st.plotly_chart(fig, use_container_width=True)
-    st.caption("Volume Profile over the visible window: each bar's volume is spread across its "
-               "OHLC range. The POC is the price where the most volume changed hands; the 70% "
-               "value area brackets it. Descriptive, not predictive.")
+    st.caption("Volume Profile overlaid on the candles: the horizontal bars (right panel) share "
+               "the price axis, so each volume level reads directly against the price action. The POC "
+               "marks where the most volume changed hands; the shaded 70% value area brackets it. "
+               "Descriptive, not predictive.")
 
 with tab_fib:
     fib = fib_levels(df, lookback=min(len(df), 120))
