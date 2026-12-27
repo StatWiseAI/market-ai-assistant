@@ -36,13 +36,13 @@ TV_SYMBOLS = {
 
 # Timeframes offered in the app. Yahoo intraday limits: 1m -> last ~7 days,
 # 5m/15m/30m/60m -> last ~60 days, so keep default lookbacks short.
-INTERVALS = ["1m", "5m", "15m", "30m", "1h", "1d", "1wk"]
+INTERVALS = ["1m", "5m", "15m", "30m", "1h", "4h", "1d", "1wk"]
 DEFAULT_INTERVAL = "5m"
 DEFAULT_PERIOD = "5d"
 
 # TradingView widget interval codes (widget API values), keyed by our intervals.
 TV_INTERVALS = {"1m": "1", "5m": "5", "15m": "15", "30m": "30",
-                "1h": "60", "1d": "D", "1wk": "W"}
+                "1h": "60", "4h": "240", "1d": "D", "1wk": "W"}
 
 # Fallback interval/period pair when intraday data is unavailable
 # (weekends, rate limits, some forex/futures tickers).

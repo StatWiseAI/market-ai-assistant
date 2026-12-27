@@ -29,7 +29,7 @@ import statwise_theme as swt
 from src.config import SYMBOLS, TV_SYMBOLS, TV_INTERVALS, INTERVALS, DEFAULT_INTERVAL, DEFAULT_PERIOD, REFRESH_SECONDS
 from src.data_pipeline import fetch_ohlcv
 from src.indicators import aggregate_technical_gauge, compute_ema
-from src.advanced_analysis import volume_profile, fib_levels, amd_phases
+from src.advanced_analysis import volume_profile, fib_levels, amd_phases, trade_plan
 from src.llm_agent import get_ai_read, available_providers
 from src.evaluation import log_ai_read
 
@@ -60,9 +60,12 @@ else:
     _ai_hint = None
 ai_provider = _default if _provs else None
 interval = st.sidebar.selectbox("Timeframe", INTERVALS, index=INTERVALS.index(DEFAULT_INTERVAL))
-max_period = "7d" if interval == "1m" else ("1mo" if interval in ("5m", "15m", "30m", "1h") else "6mo")
-period_opts = [p for p in ["5d", "7d", "1mo", "3mo", "6mo"] if p != "7d" or interval == "1m"]
-period = st.sidebar.selectbox("Lookback window", period_opts, index=0)
+# Yahoo limits: 1m -> last 7 days; 5m-1h -> ~60 days; 4h is built by resampling 1h.
+PERIODS_BY_TF = {"1m": ["1d", "5d", "7d"], "5m": ["5d", "1mo"], "15m": ["5d", "1mo"],
+                 "30m": ["5d", "1mo"], "1h": ["1mo", "3mo"], "4h": ["3mo", "6mo"],
+                 "1d": ["3mo", "6mo", "1y"], "1wk": ["1y", "2y"]}
+period = st.sidebar.selectbox("Lookback window", PERIODS_BY_TF.get(interval, ["5d", "1mo"]), index=0)
+st.sidebar.caption(f"Valid lookbacks for {interval}: " + ", ".join(PERIODS_BY_TF.get(interval, [])))
 
 events_raw = st.sidebar.text_area(
     "Upcoming economic events (optional, one per line)",
@@ -90,7 +93,13 @@ def _fetch(symbol_display: str, interval: str, period: str) -> pd.DataFrame:
 
 try:
     with st.spinner(f"Fetching live {interval} data for {symbol_display}…"):
-        df = _fetch(symbol_display, interval, period)
+        yf_interval, yf_period = ("1h", period) if interval == "4h" else (interval, period)
+        raw = _fetch(symbol_display, yf_interval, yf_period)
+        if interval == "4h" and not raw.empty:
+            df = raw.resample("4h").agg({"Open": "first", "High": "max", "Low": "min",
+                                         "Close": "last", "Volume": "sum"}).dropna()
+        else:
+            df = raw
         fetch_time = datetime.now(BERLIN)
 except Exception as exc:  # noqa: BLE001
     st.error(f"Could not fetch data: {exc}")
@@ -100,10 +109,27 @@ st.caption(f"🕒 Data fetched **{fetch_time.strftime('%d %b %Y %H:%M:%S')} Euro
            f"feed: Yahoo Finance (analytics) + TradingView widget (chart) · "
            f"crypto pairs are near-real-time, equities/forex may be delayed by the exchange.")
 
-st.title(f"{symbol_display} — {interval} live read")
 if df.empty:
     st.info("No data for this symbol/timeframe (market closed?) — try another timeframe.")
     st.stop()
+
+# --- live price header -------------------------------------------------------
+last = float(df["Close"].iloc[-1])
+prev = float(df["Close"].iloc[-2]) if len(df) > 1 else last
+chg, chg_pct = last - prev, (last / prev - 1) * 100 if prev else 0.0
+_hdr = st.columns([1.2, 1, 1, 1, 1.4])
+_hdr[0].metric(f"💰 {symbol_display} — live", f"{last:,.2f}",
+               delta=f"{chg:+,.2f} ({chg_pct:+.2f}%)")
+_hdr[1].metric("Window high", f"{df['High'].max():,.2f}")
+_hdr[2].metric("Window low", f"{df['Low'].min():,.2f}")
+_hdr[3].metric("Bars loaded", f"{len(df):,}")
+with _hdr[4]:
+    st.markdown(f"<div class='sw-note' style='padding:8px 12px'><b>🟢 LIVE</b> · refreshed "
+                f"{fetch_time.strftime('%H:%M:%S')} Berlin · auto every {REFRESH_SECONDS}s</div>",
+                unsafe_allow_html=True)
+st.divider()
+
+st.title(f"{symbol_display} — {interval} live read")
 
 # ---------------------------------------------------------------------------
 # Row 1: price chart + gauge
@@ -136,9 +162,9 @@ st.divider()
 # ---------------------------------------------------------------------------
 # Row 2: the live analysis tabs
 # ---------------------------------------------------------------------------
-tab_price, tab_tv, tab_vp, tab_fib, tab_amd, tab_ai = st.tabs(
+tab_price, tab_tv, tab_vp, tab_fib, tab_amd, tab_tp, tab_ai = st.tabs(
     ["🕯 EMA Trend", "📡 TradingView Live", "📊 Volume Profile",
-     "📐 Fibonacci", "🧭 AMD Phases", "🤖 AI Read"])
+     "📐 Fibonacci", "🧭 AMD Phases", "🎯 Trade Plan", "🤖 AI Read"])
 
 with tab_price:
     fig = go.Figure(data=[go.Candlestick(
@@ -214,6 +240,49 @@ with tab_amd:
     st.caption("Phase counts in this window: " + ", ".join(f"**{k}** {v}" for k, v in counts.items())
                + ". Accumulation = range with low volume; manipulation = raid through a prior "
                "extreme that fails; distribution = volume-backed expansion move. Heuristic only.")
+
+with tab_tp:
+    st.caption("A mechanical, risk-first trade TEMPLATE derived from the live window — "
+               "not financial advice, and it predicts nothing. It exists so every suggestion "
+               "you test has explicit risk numbers attached.")
+    c1, c2, c3 = st.columns(3)
+    capital = c1.number_input("Account capital", min_value=100.0, value=10000.0, step=500.0)
+    risk_pct = c2.number_input("Risk per trade (% of capital)", min_value=0.1, max_value=10.0,
+                               value=1.0, step=0.1, help="Standard practice: 0.5–2%.")
+    rr = c3.selectbox("Reward:Risk", [1.0, 1.5, 2.0, 3.0], index=2)
+
+    plan = trade_plan(df, gauge, capital=float(capital), risk_pct=float(risk_pct), rr=float(rr))
+    if not plan.get("valid"):
+        st.warning(plan["reason"])
+    else:
+        m1, m2, m3, m4 = st.columns(4)
+        sign = 1 if "LONG" in plan["direction"] else -1
+        m1.metric("Entry (live price)", f"{plan['entry']:,.2f}")
+        m2.metric("🛑 Stop loss", f"{plan['sl']:,.2f}", delta=f"{sign * plan['sl_dist']:+,.2f} from entry",
+                  delta_color="inverse")
+        m3.metric("🎯 Take profit", f"{plan['tp']:,.2f}", delta=f"{sign * plan['tp_dist']:+,.2f} from entry")
+        m4.metric("Size (units)", f"{plan['units']:,.4g}",
+                  help="units = (capital × risk%) ÷ stop distance. For gold in USD, units ≈ troy oz.")
+        k1, k2, k3 = st.columns(3)
+        k1.metric("Risk amount", f"{plan['risk_amount']:,.2f}")
+        k2.metric("Position notional", f"{plan['notional']:,.2f}")
+        k3.metric("Implied leverage", f"{plan['leverage']:.2f}×",
+                  help="notional ÷ capital. Above 1.0 means the position exceeds your cash — "
+                       "reduce size or accept margin.")
+        fig = go.Figure(data=[go.Candlestick(
+            x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
+            increasing_line_color=swt.NAVY, decreasing_line_color=swt.ORANGE, name="Price")])
+        for lvl, col, lab in [(plan["entry"], swt.PALETTE[2], "Entry"),
+                              (plan["sl"], "#C44242", "Stop loss"),
+                              (plan["tp"], "#3E8E7E", "Take profit")]:
+            fig.add_hline(y=lvl, line=dict(color=col, width=1.6, dash="dash"),
+                          annotation_text=lab, annotation_font_size=11)
+        fig.update_layout(height=380, xaxis_rangeslider_visible=False,
+                          margin=dict(l=10, r=10, t=30, b=10),
+                          paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+        st.plotly_chart(fig, use_container_width=True)
+        st.caption(plan["note"] + " The plan recalculates on every live refresh — a static "
+                   "trading decision should be written down, not re-derived each minute.")
 
 # ---------------------------------------------------------------------------
 # Row 3: AI assistant (unchanged logic)

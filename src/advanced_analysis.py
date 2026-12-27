@@ -95,3 +95,46 @@ def amd_phases(df: pd.DataFrame, n_segments: int = 6) -> dict:
     return {"segments": pd.DataFrame(rows),
             "note": "ICT-inspired heuristic on the visible window — descriptive only, "
                     "not evidence of smart-money activity."}
+
+
+# ---------------------------------------------------------------- trade plan
+def trade_plan(df: pd.DataFrame, gauge: dict, capital: float = 10000.0,
+               risk_pct: float = 1.0, rr: float = 2.0) -> dict:
+    """
+    Mechanical ATR-based trade TEMPLATE from the live window:
+      direction = technical gauge verdict (Buy -> long, Sell -> short)
+      entry     = last live price
+      SL        = entry -/+ 1.5 x ATR(14)   (stop beyond the entry zone)
+      TP        = entry +/- rr x 1.5 x ATR  (target beyond the stop)
+      size      = capital x risk_pct / SL distance  (risk-first sizing)
+    A teaching template, NOT financial advice — it contains no view beyond
+    the gauge and the volatility already visible in the data.
+    """
+    high, low, close = df["High"], df["Low"], df["Close"]
+    prev_close = close.shift(1)
+    tr = pd.concat([high - low, (high - prev_close).abs(), (low - prev_close).abs()], axis=1).max(axis=1)
+    atr = float(tr.rolling(14).mean().iloc[-1])
+    entry = float(close.iloc[-1])
+
+    verdict = gauge.get("verdict", "Neutral")
+    direction = {"Buy": "LONG (buy)", "Sell": "SHORT (sell)"}.get(verdict)
+    if direction is None or not atr or atr <= 0 or entry != entry:
+        return {"valid": False, "reason": ("Gauge is Neutral — no directional edge to template."
+                                           if verdict == "Neutral" else
+                                           "ATR not computable on this window (too few bars)."),
+                "entry": entry, "atr": atr}
+
+    sl_dist, tp_dist = 1.5 * atr, rr * 1.5 * atr
+    sign = 1 if verdict == "Buy" else -1
+    sl = entry - sign * sl_dist
+    tp = entry + sign * tp_dist
+    risk_amount = capital * risk_pct / 100.0
+    units = risk_amount / sl_dist
+    notional = units * entry
+    return {"valid": True, "direction": direction, "entry": entry, "sl": sl, "tp": tp,
+            "sl_dist": sl_dist, "tp_dist": tp_dist, "atr": atr,
+            "risk_amount": risk_amount, "units": units, "notional": notional,
+            "leverage": notional / capital if capital else float("nan"),
+            "rr": rr,
+            "note": "Mechanical ATR template from the gauge verdict — stop beyond the entry, "
+                    "target beyond the stop (RR %.1f:1). Not financial advice." % rr}
