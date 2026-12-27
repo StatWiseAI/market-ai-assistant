@@ -1,59 +1,79 @@
 """
 streamlit_app.py
 -----------------
-MarketPulse AI Assistant -- the companion app to the MarketPulse dashboard.
+MarketPulse AI Assistant — LIVE market terminal + AI read.
 
-This is the file students will spend the most time on. The ML/data-pipeline
-logic already lives in src/ (provided). Your job is the UI: wiring up the
-symbol picker, showing the data, calling the AI agent, and displaying the
-result clearly -- plus any styling/UX polish and the deployment steps in
-STUDENT_GUIDE.md.
-
-Run locally with:  streamlit run app/streamlit_app.py
+Live features:
+- Real-time data via yfinance (Yahoo feed), auto-refreshed every 60 s
+- Embedded TradingView widget (the truly-live TradingView feed)
+- Timeframes: 1m, 5m, 15m, 30m, 1h, 1d, 1wk
+- Volume Profile (POC + value area), auto Fibonacci retracements,
+  AMD phase heuristic, technical gauge, and the AI assistant
 """
 
 import os
 import sys
+from datetime import datetime
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 from dotenv import load_dotenv
 
-# Make sure `src` is importable whether this file is run from the project
-# root or from inside app/.
 sys.path.append(str(Path(__file__).resolve().parent.parent))
 
-from src.config import SYMBOLS
+import statwise_theme as swt
+
+from src.config import SYMBOLS, TV_SYMBOLS, TV_INTERVALS, INTERVALS, DEFAULT_INTERVAL, DEFAULT_PERIOD, REFRESH_SECONDS
 from src.data_pipeline import fetch_ohlcv
-from src.indicators import aggregate_technical_gauge
-from src.llm_agent import get_ai_read
+from src.indicators import aggregate_technical_gauge, compute_ema
+from src.advanced_analysis import volume_profile, fib_levels, amd_phases
+from src.llm_agent import get_ai_read, available_providers
 from src.evaluation import log_ai_read
 
 load_dotenv()
+swt.apply_skin("MarketPulse AI Assistant", page_icon="📈")
 
-st.set_page_config(page_title="MarketPulse AI Assistant", page_icon="📈", layout="wide")
+# --- auto-refresh: rerun the script every REFRESH_SECONDS so prices stay live ---
+try:
+    from streamlit_autorefresh import st_autorefresh
+    st_autorefresh(interval=REFRESH_SECONDS * 1000, key="mp_live_refresh")
+except Exception:
+    st.sidebar.caption("Tip: `pip install streamlit-autorefresh` enables 60 s auto-refresh.")
+
+BERLIN = ZoneInfo("Europe/Berlin")
 
 # ---------------------------------------------------------------------------
 # Sidebar
 # ---------------------------------------------------------------------------
 st.sidebar.title("📈 MarketPulse AI Assistant")
-st.sidebar.caption("Companion app to the MarketPulse live market terminal")
+st.sidebar.caption("Live market terminal — TradingView chart, yfinance analytics, AI read")
 
 symbol_display = st.sidebar.selectbox("Focus symbol", list(SYMBOLS.keys()))
-interval = st.sidebar.selectbox("Interval", ["15m", "1h", "1d"], index=0)
-period = st.sidebar.selectbox("Lookback window", ["5d", "1mo", "3mo", "6mo"], index=0)
+_provs = available_providers()
+if not _provs:
+    _ai_hint = "⚙️ No AI key set (ANTHROPIC_API_KEY or GEMINI_API_KEY) — the AI read is offline; all market analytics stay live."
+else:
+    _default = _provs[0] if len(_provs) == 1 else st.sidebar.radio("AI provider", _provs, index=0, horizontal=True)
+    _ai_hint = None
+ai_provider = _default if _provs else None
+interval = st.sidebar.selectbox("Timeframe", INTERVALS, index=INTERVALS.index(DEFAULT_INTERVAL))
+max_period = "7d" if interval == "1m" else ("1mo" if interval in ("5m", "15m", "30m", "1h") else "6mo")
+period_opts = [p for p in ["5d", "7d", "1mo", "3mo", "6mo"] if p != "7d" or interval == "1m"]
+period = st.sidebar.selectbox("Lookback window", period_opts, index=0)
 
-# Optional: paste upcoming economic events relevant to this symbol
-# (in a fuller build this could be pulled from a live economic calendar API).
 events_raw = st.sidebar.text_area(
     "Upcoming economic events (optional, one per line)",
     placeholder="e.g. Fri 14:30 UTC: US Non-Farm Payrolls",
 )
 economic_events = [line.strip() for line in events_raw.splitlines() if line.strip()] or None
 
-fetch_clicked = st.sidebar.button("🔄 Fetch latest data", use_container_width=True)
+colr1, colr2 = st.sidebar.columns(2)
+manual_refresh = colr1.button("🔄 Refresh", use_container_width=True)
+live_badge = colr2.markdown(f"🟢 **LIVE** · {REFRESH_SECONDS}s" if "st_autorefresh" in dir()
+                            else "🟡 refresh manually")
 
 st.sidebar.divider()
 st.sidebar.caption(
@@ -62,40 +82,44 @@ st.sidebar.caption(
 )
 
 # ---------------------------------------------------------------------------
-# Session state
+# Data: fetch FRESH every rerun (cache only 30 s so interactions stay fast)
 # ---------------------------------------------------------------------------
-if "df" not in st.session_state or fetch_clicked:
-    try:
-        with st.spinner(f"Fetching real market data for {symbol_display}..."):
-            st.session_state.df = fetch_ohlcv(symbol_display, interval=interval, period=period)
-            st.session_state.symbol_display = symbol_display
-    except Exception as exc:  # noqa: BLE001
-        st.error(f"Could not fetch data: {exc}")
-        st.stop()
+@st.cache_data(ttl=30, show_spinner=False)
+def _fetch(symbol_display: str, interval: str, period: str) -> pd.DataFrame:
+    return fetch_ohlcv(symbol_display, interval=interval, period=period, use_cache=False)
 
-df = st.session_state.get("df")
-current_symbol = st.session_state.get("symbol_display", symbol_display)
-
-# ---------------------------------------------------------------------------
-# Main layout
-# ---------------------------------------------------------------------------
-st.title(f"{current_symbol} — AI Market Read")
-
-if df is None or df.empty:
-    st.info("Click **Fetch latest data** in the sidebar to get started.")
+try:
+    with st.spinner(f"Fetching live {interval} data for {symbol_display}…"):
+        df = _fetch(symbol_display, interval, period)
+        fetch_time = datetime.now(BERLIN)
+except Exception as exc:  # noqa: BLE001
+    st.error(f"Could not fetch data: {exc}")
     st.stop()
 
+st.caption(f"🕒 Data fetched **{fetch_time.strftime('%d %b %Y %H:%M:%S')} Europe/Berlin** · "
+           f"feed: Yahoo Finance (analytics) + TradingView widget (chart) · "
+           f"crypto pairs are near-real-time, equities/forex may be delayed by the exchange.")
+
+st.title(f"{symbol_display} — {interval} live read")
+if df.empty:
+    st.info("No data for this symbol/timeframe (market closed?) — try another timeframe.")
+    st.stop()
+
+# ---------------------------------------------------------------------------
+# Row 1: price chart + gauge
+# ---------------------------------------------------------------------------
 col_chart, col_gauge = st.columns([2, 1])
+gauge = aggregate_technical_gauge(df)
 
 with col_chart:
     fig = go.Figure(data=[go.Candlestick(
         x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
+        increasing_line_color=swt.NAVY, decreasing_line_color=swt.ORANGE,
     )])
-    fig.update_layout(height=420, margin=dict(l=10, r=10, t=30, b=10),
-                       xaxis_rangeslider_visible=False)
+    fig.update_layout(height=400, margin=dict(l=10, r=10, t=30, b=10),
+                      xaxis_rangeslider_visible=False,
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
     st.plotly_chart(fig, use_container_width=True)
-
-gauge = aggregate_technical_gauge(df)
 
 with col_gauge:
     st.subheader("Technical Gauge")
@@ -110,52 +134,134 @@ with col_gauge:
 st.divider()
 
 # ---------------------------------------------------------------------------
-# AI Assistant panel
+# Row 2: the live analysis tabs
 # ---------------------------------------------------------------------------
-st.subheader("🤖 Ask the AI Assistant")
-st.caption(
-    "The assistant reads the same price and technical data shown above (plus "
-    "any economic events you listed) and returns a plain-language read. "
-    "It does not use any information beyond what's on this page."
-)
+tab_price, tab_tv, tab_vp, tab_fib, tab_amd, tab_ai = st.tabs(
+    ["🕯 EMA Trend", "📡 TradingView Live", "📊 Volume Profile",
+     "📐 Fibonacci", "🧭 AMD Phases", "🤖 AI Read"])
 
-if st.button("Get AI read", type="primary"):
-    if not os.environ.get("ANTHROPIC_API_KEY"):
-        st.error(
-            "No ANTHROPIC_API_KEY found. Add it to a .env file locally, or to "
-            "your app's Secrets if deployed on Streamlit Community Cloud. "
-            "See STUDENT_GUIDE.md."
-        )
-    else:
-        with st.spinner("Thinking..."):
-            result = get_ai_read(current_symbol, df, gauge, economic_events)
-            log_ai_read(current_symbol, result, close_price=float(df["Close"].iloc[-1]))
-            st.session_state.ai_result = result
+with tab_price:
+    fig = go.Figure(data=[go.Candlestick(
+        x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
+        increasing_line_color=swt.NAVY, decreasing_line_color=swt.ORANGE, name="Price")])
+    for w, col in [(20, swt.PALETTE[2]), (50, swt.PALETTE[3])]:
+        fig.add_scatter(x=df.index, y=compute_ema(df["Close"], w), name=f"EMA{w}",
+                        line=dict(width=1.5, color=col))
+    fig.update_layout(height=420, xaxis_rangeslider_visible=False,
+                      margin=dict(l=10, r=10, t=30, b=10),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+                      legend=dict(orientation="h", y=1.1, x=0))
+    st.plotly_chart(fig, use_container_width=True)
+    st.caption("Candlesticks with EMA 20/50 overlays — computed on the live feed.")
 
-result = st.session_state.get("ai_result")
-if result:
-    stance_color = {"Bullish": "🟢", "Bearish": "🔴", "Neutral": "🟡"}.get(result["stance"], "⚪")
+with tab_tv:
+    st.caption("The embedded **TradingView** chart below is a genuine live TradingView feed "
+               "(independent of yfinance). Use its own toolbar to switch timeframes, "
+               "indicators and drawing tools.")
+    from streamlit.components.v1 import html as st_html
+    tv_sym = TV_SYMBOLS.get(symbol_display, "NASDAQ:AAPL")
+    tv_int = TV_INTERVALS.get(interval, "15")
+    widget = f"""<!-- TradingView Widget -->
+    <div class="tradingview-widget-container" style="height:520px;">
+      <iframe src="https://s.tradingview.com/widgetembed/?symbol={tv_sym}&interval={tv_int}&theme=light&style=candles&timezone=Etc%2FUTC&hide_side_toolbar=0&withdateranges=1&studies=RSI%40tv-basicstudies" style="width:100%;height:100%;border:0;" allowtransparency="true" allowfullscreen></iframe>
+    </div>"""
+    st_html(widget, height=520)
+    st.caption(f"Symbol: {tv_sym} · default interval: {interval} · RSI study preloaded.")
+
+with tab_vp:
+    vp = volume_profile(df, bins=24)
+    c1, c2, c3 = st.columns(3)
+    c1.metric("POC (point of control)", f"{vp['poc']:.2f}" if vp["poc"] == vp["poc"] else "n/a")
+    c2.metric("Value area low", f"{vp['value_area'][0]:.2f}" if vp["value_area"][0] == vp["value_area"][0] else "n/a")
+    c3.metric("Value area high", f"{vp['value_area'][1]:.2f}" if vp["value_area"][1] == vp["value_area"][1] else "n/a")
+    prof = vp["profile"]
+    fig = go.Figure(go.Bar(x=prof["volume"], y=prof["price"], orientation="h",
+                           marker_color=swt.NAVY, name="volume"))
+    fig.update_layout(height=420, margin=dict(l=10, r=10, t=30, b=10),
+                      xaxis_title="Volume traded in bin", yaxis_title="Price",
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    st.plotly_chart(fig, use_container_width=True)
+    st.caption("Volume Profile over the visible window: each bar's volume is spread across its "
+               "OHLC range. The POC is the price where the most volume changed hands; the 70% "
+               "value area brackets it. Descriptive, not predictive.")
+
+with tab_fib:
+    fib = fib_levels(df, lookback=min(len(df), 120))
+    fig = go.Figure(data=[go.Candlestick(
+        x=df.index, open=df["Open"], high=df["High"], low=df["Low"], close=df["Close"],
+        increasing_line_color=swt.NAVY, decreasing_line_color=swt.ORANGE, name="Price")])
+    colors = ["#C44242", "#D9A03C", "#3E8E7E", "#7C5CBF", "#4A90A4"]
+    for (label, lvl), col in zip(fib["levels"].items(), colors):
+        fig.add_hline(y=lvl, line=dict(color=col, width=1.2, dash="dot"),
+                      annotation_text=f"fib {label}", annotation_font_size=10)
+    fig.update_layout(height=440, xaxis_rangeslider_visible=False,
+                      margin=dict(l=10, r=10, t=30, b=10),
+                      paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)")
+    st.plotly_chart(fig, use_container_width=True)
     c1, c2 = st.columns(2)
-    c1.metric("Stance", f"{stance_color} {result['stance']}")
-    c2.metric("Confidence", result["confidence"])
+    with c1:
+        st.markdown(f"Swing high **{fib['swing_high']:.2f}** · swing low **{fib['swing_low']:.2f}** — {fib['direction']}.")
+    with c2:
+        st.markdown(" · ".join(f"**{k}** {v:.2f}" for k, v in fib["levels"].items()))
+    st.caption("Auto retracement levels from the visible swing high/low (last 120 bars). "
+               "Fibonacci levels are widely watched reference points, not trading signals.")
 
-    st.write("**Summary**")
-    st.write(result["summary"])
+with tab_amd:
+    st.caption(amd_phases(df)["note"])
+    segs = amd_phases(df)["segments"]
+    st.dataframe(segs, use_container_width=True, hide_index=True)
+    counts = segs["phase"].str.split(" ").str[0].value_counts()
+    st.caption("Phase counts in this window: " + ", ".join(f"**{k}** {v}" for k, v in counts.items())
+               + ". Accumulation = range with low volume; manipulation = raid through a prior "
+               "extreme that fails; distribution = volume-backed expansion move. Heuristic only.")
 
-    kf_col, risk_col = st.columns(2)
-    with kf_col:
-        st.write("**Key factors**")
-        for factor in result.get("key_factors", []):
-            st.write(f"- {factor}")
-    with risk_col:
-        st.write("**Risks**")
-        for risk in result.get("risks", []):
-            st.write(f"- {risk}")
-
+# ---------------------------------------------------------------------------
+# Row 3: AI assistant (unchanged logic)
+# ---------------------------------------------------------------------------
+with tab_ai:
+    st.subheader("🤖 Ask the AI Assistant")
     st.caption(
-        "This is a research aid generated by a language model, not financial "
-        "advice, and not an instruction to trade."
+        "The assistant reads the same price and technical data shown above (plus "
+        "any economic events you listed) and returns a plain-language read. "
+        "It does not use any information beyond what's on this page."
     )
 
+    if st.button("Get AI read", type="primary"):
+        if not ai_provider:
+            st.error(
+                "No AI provider key found. Add ANTHROPIC_API_KEY or GEMINI_API_KEY to a .env "
+                "file locally, or to your app's Secrets if deployed on Streamlit Community "
+                "Cloud. See STUDENT_GUIDE.md."
+            )
+        else:
+            with st.spinner("Thinking..."):
+                result = get_ai_read(symbol_display, df, gauge, economic_events)
+                log_ai_read(current_symbol, result, close_price=float(df["Close"].iloc[-1]))
+                st.session_state.ai_result = result
+
+    result = st.session_state.get("ai_result")
+    if result:
+        stance_color = {"Bullish": "🟢", "Bearish": "🔴", "Neutral": "🟡"}.get(result["stance"], "⚪")
+        c1, c2 = st.columns(2)
+        c1.metric("Stance", f"{stance_color} {result['stance']}")
+        c2.metric("Confidence", result["confidence"])
+
+        st.write("**Summary**")
+        st.write(result["summary"])
+
+        kf_col, risk_col = st.columns(2)
+        with kf_col:
+            st.write("**Key factors**")
+            for factor in result.get("key_factors", []):
+                st.write(f"- {factor}")
+        with risk_col:
+            st.write("**Risks**")
+            for risk in result.get("risks", []):
+                st.write(f"- {risk}")
+
+        st.caption(
+            "This is a research aid generated by a language model, not financial "
+            "advice, and not an instruction to trade."
+        )
 
 st.markdown("<div style='text-align:center;color:#8899a6;font-size:.8rem;padding:10px 0 20px'>📊 Built by <b>StatWise AI</b> · statwiseai.com · Business analytics &amp; AI agents</div>", unsafe_allow_html=True)

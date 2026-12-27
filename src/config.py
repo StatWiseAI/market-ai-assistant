@@ -3,17 +3,12 @@ config.py
 ---------
 Central configuration for the MarketPulse AI Agent.
 
-This file is provided by the instructor. Students generally should NOT need
-to edit it, unless you want to add/remove a tradeable symbol.
-
-SYMBOLS maps the human-readable name shown in the MarketPulse dashboard to the
-real ticker symbol used by Yahoo Finance (via the `yfinance` library). These
-are REAL, live market tickers -- when you run data_pipeline.py you are
-downloading actual historical price data, not synthetic/fake data.
+SYMBOLS maps the human-readable name shown in the dashboard to the
+real ticker symbol used by Yahoo Finance (via the `yfinance` library).
+TV_SYMBOLS maps the same names to TradingView widget symbols, so the
+embedded TradingView chart shows the same instrument live.
 """
 
-# The 9 focus symbols from the MarketPulse dashboard (crypto, equities, forex,
-# commodities) mapped to their Yahoo Finance ticker codes.
 SYMBOLS = {
     "BTC/USDT": "BTC-USD",
     "ETH/USDT": "ETH-USD",
@@ -26,14 +21,33 @@ SYMBOLS = {
     "Crude Oil": "CL=F",
 }
 
-# Default data resolution and lookback window used when fetching data.
-# 15m interval matches the MarketPulse dashboard's advanced chart panel.
-# Yahoo Finance only keeps intraday (15m) data for a limited lookback window
-# (~60 days), which is why the default period is short.
-DEFAULT_INTERVAL = "15m"
+# TradingView widget symbols for the embedded live chart (same keys as SYMBOLS).
+TV_SYMBOLS = {
+    "BTC/USDT": "BINANCE:BTCUSDT",
+    "ETH/USDT": "BINANCE:ETHUSDT",
+    "Apple": "NASDAQ:AAPL",
+    "Tesla": "NASDAQ:TSLA",
+    "Nvidia": "NASDAQ:NVDA",
+    "EUR/USD": "FX:EURUSD",
+    "GBP/USD": "FX:GBPUSD",
+    "Gold": "OANDA:XAUUSD",
+    "Crude Oil": "TVC:USOIL",
+}
+
+# Timeframes offered in the app. Yahoo intraday limits: 1m -> last ~7 days,
+# 5m/15m/30m/60m -> last ~60 days, so keep default lookbacks short.
+INTERVALS = ["1m", "5m", "15m", "30m", "1h", "1d", "1wk"]
+DEFAULT_INTERVAL = "5m"
 DEFAULT_PERIOD = "5d"
 
-# Fallback interval/period pair for symbols or environments where intraday
-# data is unavailable (e.g. some forex/futures tickers, weekends, rate limits).
+# TradingView widget interval codes (widget API values), keyed by our intervals.
+TV_INTERVALS = {"1m": "1", "5m": "5", "15m": "15", "30m": "30",
+                "1h": "60", "1d": "D", "1wk": "W"}
+
+# Fallback interval/period pair when intraday data is unavailable
+# (weekends, rate limits, some forex/futures tickers).
 FALLBACK_INTERVAL = "1d"
 FALLBACK_PERIOD = "6mo"
+
+# Live refresh cadence (seconds) for the auto-refresh component.
+REFRESH_SECONDS = 60
