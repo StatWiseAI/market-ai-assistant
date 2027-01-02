@@ -28,7 +28,8 @@ import statwise_theme as swt
 
 from src.config import SYMBOLS, TV_SYMBOLS, TV_INTERVALS, INTERVALS, DEFAULT_INTERVAL, DEFAULT_PERIOD, REFRESH_SECONDS, LOOKBACK_MAP
 from src.data_pipeline import fetch_ohlcv
-from src.indicators import aggregate_technical_gauge, compute_ema
+from src.tv_quotes import get_tv_quote
+from src.indicators import aggregate_technical_gauge, compute_ema, compute_vwap
 from src.advanced_analysis import volume_profile, fib_levels, amd_phases, trade_plan
 from src.llm_agent import get_ai_read, available_providers
 from src.evaluation import log_ai_read
@@ -117,9 +118,13 @@ except Exception as exc:  # noqa: BLE001
     st.error(f"Could not fetch data: {exc}")
     st.stop()
 
-st.caption(f"🕒 Data fetched **{fetch_time.strftime('%d %b %Y %H:%M:%S')} Europe/Berlin** · "
-           f"feed: Yahoo Finance (analytics) + TradingView widget (chart) · "
-           f"crypto pairs are near-real-time, equities/forex may be delayed by the exchange.")
+_delayed = yf_interval in ("1m", "5m", "15m", "30m", "1h", "4h")
+st.caption(f"🕒 Fetched **{fetch_time.strftime('%d %b %Y %H:%M:%S')} Europe/Berlin** · "
+           f"analytics feed: **Yahoo Finance** ({yf_period} of {yf_interval} bars"
+           + (" — Yahoo can lag real time by up to ~15 min" if _delayed else "") + ") · "
+           "chart: TradingView (real-time). **The TradingView tab is the true live price** — "
+           "the header and gauge follow the Yahoo feed and can differ slightly from spot quotes "
+           "on forex-factory etc. (exchange delays, futures vs spot).")
 
 if df.empty:
     st.info("No data for this symbol/timeframe (market closed?) — try another timeframe.")
@@ -129,9 +134,20 @@ if df.empty:
 last = float(df["Close"].iloc[-1])
 prev = float(df["Close"].iloc[-2]) if len(df) > 1 else last
 chg, chg_pct = last - prev, (last / prev - 1) * 100 if prev else 0.0
+_tvq = get_tv_quote(TV_SYMBOLS.get(symbol_display, ""))
 _hdr = st.columns([1.2, 1, 1, 1, 1.4])
-_hdr[0].metric(f"💰 {symbol_display} — live", f"{last:,.2f}",
-               delta=f"{chg:+,.2f} ({chg_pct:+.2f}%)")
+if _tvq:
+    _hdr[0].metric(f"💰 {symbol_display} — LIVE · TradingView", f"{_tvq['close']:,.2f}",
+                   delta=f"{_tvq['chg_pct']:+.2f}% (1 day)")
+    st.caption(f"Headline price: **TradingView real-time** for {TV_SYMBOLS[symbol_display]}. "
+               f"Analytics below (gauge, VWAP, volume profile, trade plan) are computed from the "
+               f"Yahoo {yf_interval} feed (last bar {last:,.2f}, can lag ~15 min) — the small gap "
+               f"vs the headline is the feed delay / spot-vs-futures basis.")
+else:
+    _hdr[0].metric(f"💰 {symbol_display} · Yahoo feed", f"{last:,.2f}",
+                   delta=f"{chg:+,.2f} ({chg_pct:+.2f}%)")
+    st.caption("TradingView quote unavailable right now — header shows the Yahoo analytics price "
+               "(may lag real time). The TradingView chart tab remains live.")
 _hdr[1].metric("Window high", f"{df['High'].max():,.2f}")
 _hdr[2].metric("Window low", f"{df['Low'].min():,.2f}")
 _hdr[3].metric("Bars loaded", f"{len(df):,}")
@@ -164,6 +180,7 @@ with col_gauge:
     verdict_color = {"Buy": "🟢", "Sell": "🔴", "Neutral": "🟡"}[gauge["verdict"]]
     st.metric("Verdict", f"{verdict_color} {gauge['verdict']}")
     st.caption(f"Buy votes: {gauge['buy']} · Sell votes: {gauge['sell']} · Neutral: {gauge['neutral']}")
+    st.caption("⚠️ Gauge and all indicator tabs are computed from the **Yahoo feed shown above** — if that lags real time, the verdict lags with it. Cross-check live quotes in the TradingView tab.")
     with st.expander("Indicator breakdown"):
         for name, vote in gauge["details"].items():
             st.write(f"**{name}:** {vote}")
@@ -185,12 +202,18 @@ with tab_price:
     for w, col in [(20, swt.PALETTE[2]), (50, swt.PALETTE[3])]:
         fig.add_scatter(x=df.index, y=compute_ema(df["Close"], w), name=f"EMA{w}",
                         line=dict(width=1.5, color=col))
+    if yf_interval in ("1m", "5m", "15m", "30m", "1h") and (df["Volume"] > 0).any():
+        try:
+            fig.add_scatter(x=df.index, y=compute_vwap(df), name="VWAP",
+                            line=dict(width=2.2, color=swt.ORANGE, dash="dot"))
+        except Exception:
+            pass
     fig.update_layout(height=420, xaxis_rangeslider_visible=False,
                       margin=dict(l=10, r=10, t=30, b=10),
                       paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
                       legend=dict(orientation="h", y=1.1, x=0))
     st.plotly_chart(fig, use_container_width=True)
-    st.caption("Candlesticks with EMA 20/50 overlays — computed on the live feed.")
+    st.caption("Candles with EMA 20/50 and — on intraday windows — session-anchored **VWAP** (orange, dotted): the volume-weighted average price since the last daily open; price above VWAP = bullish session bias, below = bearish.")
 
 with tab_tv:
     st.caption("The embedded **TradingView** chart below is a genuine live TradingView feed "
@@ -264,11 +287,14 @@ with tab_fib:
 with tab_amd:
     st.caption(amd_phases(df)["note"])
     segs = amd_phases(df)["segments"]
-    st.dataframe(segs, use_container_width=True, hide_index=True)
-    counts = segs["phase"].str.split(" ").str[0].value_counts()
-    st.caption("Phase counts in this window: " + ", ".join(f"**{k}** {v}" for k, v in counts.items())
-               + ". Accumulation = range with low volume; manipulation = raid through a prior "
-               "extreme that fails; distribution = volume-backed expansion move. Heuristic only.")
+    if segs is None or segs.empty or len(df) < 12:
+        st.info("Not enough bars in this window for the AMD segmentation — pick a longer lookback.")
+    else:
+        st.dataframe(segs, use_container_width=True, hide_index=True)
+        counts = segs["phase"].str.split(" ").str[0].value_counts()
+        st.caption("Phase counts in this window: " + ", ".join(f"**{k}** {v}" for k, v in counts.items())
+                   + ". Accumulation = range with low volume; manipulation = raid through a prior "
+                   "extreme that fails; distribution = volume-backed expansion move. Heuristic only.")
 
 with tab_tp:
     st.caption("A mechanical, risk-first trade TEMPLATE derived from the live window — "

@@ -138,3 +138,17 @@ def aggregate_technical_gauge(df: pd.DataFrame) -> dict:
             "rsi": float(latest_rsi),
         },
     }
+
+
+def compute_vwap(df: pd.DataFrame) -> pd.Series:
+    """Session-anchored VWAP: cumulative (typical price x volume) / cumulative volume.
+    Anchored at each new UTC day (intraday data only)."""
+    tp = (df["High"] + df["Low"] + df["Close"]) / 3
+    day = pd.Index(df.index.date, name="day") if isinstance(df.index, pd.DatetimeIndex) else None
+    if day is None:
+        raise ValueError("VWAP needs an intraday DatetimeIndex")
+    pv = tp * df["Volume"]
+    cum = pd.concat([pv, df["Volume"]], axis=1).groupby(day).cumsum()
+    out = cum.iloc[:, 0] / cum.iloc[:, 1]
+    out.index = df.index
+    return out
